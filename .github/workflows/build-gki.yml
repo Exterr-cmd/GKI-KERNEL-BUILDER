@@ -1,11 +1,16 @@
-name: Build Android GKI Kernel
+name: Build GKI 5.10 + KowSU
 
 on:
   workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: 'Branch Kernel GKI 5.10'
+        required: true
+        default: 'android12-5.10-lts'
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -21,26 +26,41 @@ jobs:
           sudo apt-get install -y bc bison build-essential ccache curl flex git gnupg gperf \
             libelf-dev libncurses5-dev libssl-dev libxml2 liblz4-tool python3 unzip zip
 
-      - name: Download Toolchain (Clang)
+      - name: Download AOSP Clang (r416183b)
         run: |
           mkdir -p clang
           wget -q https://googlesource.com
           tar -xzf clang-r416183b.tar.gz -C clang/
           rm clang-r416183b.tar.gz
 
-      - name: Clone Kernel Source
+      - name: Clone GKI 5.10 Kernel Source
         run: |
-          git clone --depth=1 -b android12-5.10 https://googlesource.com kernel
+          git clone --depth=1 -b ${{ github.event.inputs.kernel_branch }} https://googlesource.com kernel
+
+      - name: Integrate KowSU
+        working-directory: kernel
+        run: |
+          curl -LSs "https://githubusercontent.com" | bash -s main
 
       - name: Compile Kernel
         working-directory: kernel
         run: |
           export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 gki_defconfig
+          ./scripts/config --file out/.config -e CONFIG_KSU
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
           make -j$(nproc --all) O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 Image
 
-      - name: Upload Kernel Image
+      - name: Pack with AnyKernel3
+        run: |
+          git clone --depth=1 https://github.com
+          cp kernel/out/arch/arm64/boot/Image AnyKernel3/
+          cd AnyKernel3
+          rm -rf .git README.md
+          zip -r9 ../GKI-5.10-KowSU.zip *
+
+      - name: Upload AnyKernel3 Zip
         uses: actions/upload-artifact@v4
         with:
-          name: GKI-Kernel-Image
-          path: kernel/out/arch/arm64/boot/Image
+          name: GKI-5.10-KowSU
+          path: GKI-5.10-KowSU.zip
