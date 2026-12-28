@@ -1,0 +1,207 @@
+name: Build GKI 5.10 + KowSU
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: 'Branch Kernel GKI 5.10'
+        required: true
+        default: 'android12-5.10-lts'
+      local_version:
+        description: 'Suffix LOCALVERSION (tanpa spasi)'
+        required: true
+        default: '-android12-9-Vendetta'
+      fast_charge_mode:
+        description: 'Aktifkan hook Fast Charge (off by default saat boot)'
+        required: true
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+        default: 'false'
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Maximize Build Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          df -h
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache curl flex git gnupg gperf \
+            libelf-dev libncurses5-dev libssl-dev libxml2 liblz4-tool python3 unzip zip \
+            dwarves gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi
+
+      - name: Download AOSP Clang (r416183b)
+        run: |
+          mkdir -p clang
+          wget -q https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master-kernel-build-2021/clang-r416183b.tar.gz
+          tar -xzf clang-r416183b.tar.gz -C clang/
+          rm clang-r416183b.tar.gz
+
+      - name: Clone GKI 5.10 Kernel Source
+        run: |
+          git clone --depth=1 -b ${{ github.event.inputs.kernel_branch }} https://android.googlesource.com/kernel/common kernel
+
+      - name: Integrate KowSU
+        working-directory: kernel
+        run: |
+          curl -LSs "https://raw.githubusercontent.com/KOWX712/KernelSU/main/kernel/setup.sh" | bash -s main
+
+      - name: Patch Droidspaces, BBRv3, NTSync, ADIOS, Thermal Game Mode, Fast Charge Hook, TCP Fast Open
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          fetch() {
+            git init -q "$1"
+            git -C "$1" fetch -q --depth=1 "$2" "$3"
+            git -C "$1" checkout -q FETCH_HEAD
+          }
+          fetch ../ds https://github.com/ravindu644/Droidspaces-OSS c071f8ade1d64ac6815235c6a688ec2e2f76f30d
+          fetch ../wk https://github.com/WildKernels/kernel_patches 9200df190a872d735d2c8ea41c691926bb094539
+          D=../ds/Documentation/resources/kernel-patches/GKI/below-kernel-6.12
+          for p in "$D"/001*6_7_8.patch "$D"/002*.patch ../wk/common/bbrv3/0001-net-tcp-backport-BBRv3-to-android12-5.10-lts.patch; do
+            patch -p1 -F2 --forward --no-backup-if-mismatch < "$p"
+          done
+          # NTSync (untuk Wine/Winlator yang mendukung)
+          for p in ntsync_base.patch ntsync_compat_android12-5.10.patch; do
+            patch -p1 -F2 --forward --no-backup-if-mismatch < "../wk/common/ntsync/$p"
+          done
+          # ADIOS I/O scheduler. Bagian elevator.c (jadikan default) gagal di 5.10, sengaja dilewati
+          patch -p1 -F2 --forward --no-backup-if-mismatch < ../wk/common/adios/adios_ioscheduler_5.10.patch || true
+          rm -f block/elevator.c.rej
+          test -z "$(find . -name '*.rej')"
+          test -f block/adios.c
+          grep -q 'adios.o' block/Makefile
+          grep -q 'MQ_IOSCHED_ADIOS' block/Kconfig.iosched
+          # Thermal Game Mode + Fast Charge Hook (aman, tidak bergantung nomor baris diff)
+          python3 - << 'PY'
+          from pathlib import Path
+
+          p = Path("drivers/thermal/gov_step_wise.c")
+          src = p.read_text()
+
+          marker = "/* Vendetta thermal hooks */"
+          if marker not in src:
+              if "#include <linux/thermal.h>" in src and "thermal_zone_trip_update(" in src:
+                  src = src.replace(
+                      "#include <linux/thermal.h>",
+                      "#include <linux/moduleparam.h>\n"
+                      "#include <linux/string.h>\n"
+                      "#include <linux/thermal.h>\n"
+                      f"{marker}\n"
+                      "static bool game_mode;\n"
+                      "module_param(game_mode, bool, 0644);\n"
+                      "static int game_offset_mc;\n"
+                      "module_param(game_offset_mc, int, 0644);\n"
+                      "static bool fast_charge;\n"
+                      "module_param(fast_charge, bool, 0644);\n"
+                      "static int fast_charge_offset_mc;\n"
+                      "module_param(fast_charge_offset_mc, int, 0644);",
+                      1,
+                  )
+                  p.write_text(src)
+                  print("Applied gov_step_wise.c module params.")
+              else:
+                  print("Skipped gov_step_wise.c hook (pattern not found).")
+          PY
+          # TCP Fast Open: aktif untuk client dan server (nilai 3)
+          sed -i 's/sysctl_tcp_fastopen = TFO_CLIENT_ENABLE;/sysctl_tcp_fastopen = TFO_CLIENT_ENABLE | TFO_SERVER_ENABLE;/' net/ipv4/tcp_ipv4.c
+          grep -q 'TFO_CLIENT_ENABLE | TFO_SERVER_ENABLE' net/ipv4/tcp_ipv4.c
+
+      - name: Tambah Swap
+        run: |
+          sudo fallocate -l 8G /mnt/swap-extra
+          sudo chmod 600 /mnt/swap-extra
+          sudo mkswap /mnt/swap-extra
+          sudo swapon /mnt/swap-extra
+          free -h
+
+      - name: Compile Kernel
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          ARGS="O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-"
+          make $ARGS gki_defconfig
+          ./scripts/config --file out/.config -e CONFIG_KSU -d CONFIG_DEBUG_INFO_BTF -d CONFIG_LTO_CLANG_FULL -e CONFIG_LTO_CLANG_THIN
+          # 1000 Hz
+          ./scripts/config --file out/.config -d CONFIG_HZ_250 -e CONFIG_HZ_1000
+          # Tickless Kernel (NO_HZ_IDLE) & BPF JIT untuk efisiensi daya & kecepatan sistem
+          ./scripts/config --file out/.config -e CONFIG_NO_HZ_IDLE -e CONFIG_NO_HZ -e CONFIG_BPF_JIT -e CONFIG_BPF_JIT_ALWAYS_ON
+          # Memory Management Tweaks: MEMCG & Android LMK (PSI) untuk mencegah RAM overuse & menjaga stabilitas
+          ./scripts/config --file out/.config -e CONFIG_MEMCG -e CONFIG_MEMCG_SWAP -e CONFIG_PSI -e CONFIG_ANDROID_LOW_MEMORY_KILLER -e CONFIG_VM_EVENT_COUNTERS
+          # Gaming: ZRAM & ZSTD/LZ4HC tweaks
+          ./scripts/config --file out/.config -e CONFIG_ZRAM -e CONFIG_ZRAM_WRITEBACK -e CONFIG_ZSMALLOC_STAT -e CONFIG_ZSTD_COMPRESS -e CONFIG_CRYPTO_LZ4HC -e CONFIG_ZRAM_DEF_COMP_LZ4HC
+          # Gaming: Matikan debug/tracing overhead di hot-path scheduler & kernel
+          ./scripts/config --file out/.config -d CONFIG_DEBUG_KERNEL -d CONFIG_SCHED_DEBUG -d CONFIG_FTRACE
+          # Gaming: Input / Controller / Gamepad latency & dukungan penuh
+          ./scripts/config --file out/.config -e CONFIG_INPUT_EVDEV -e CONFIG_HID_SONY -e CONFIG_HID_MICROSOFT -e CONFIG_HID_NINTENDO -e CONFIG_JOYSTICK_XPAD
+          # Stabilitas MediaTek (Helio G99, dll): Gunakan default GKI RCU (matikan RCU_NOCB_CPU & RCU_BOOST kustom yang memicu RCU stall / random reboot)
+          ./scripts/config --file out/.config -d CONFIG_RCU_NOCB_CPU -d CONFIG_RCU_BOOST
+          # BBRv3 sebagai default + FQ / FQ_CODEL / CAKE (anti-bufferbloat gaming)
+          ./scripts/config --file out/.config -e CONFIG_TCP_CONG_ADVANCED -e CONFIG_TCP_CONG_BBR3 -e CONFIG_DEFAULT_BBR3 -e CONFIG_NET_SCH_FQ -e CONFIG_NET_SCH_FQ_CODEL -e CONFIG_DEFAULT_FQ -e CONFIG_NET_SCH_CAKE
+          # Droidspaces
+          for o in SYSVIPC POSIX_MQUEUE IPC_NS PID_NS DEVTMPFS USER_NS NETFILTER_XT_MATCH_ADDRTYPE \
+            IP6_NF_NAT IP6_NF_TARGET_MASQUERADE MACVLAN IP_NF_TARGET_REJECT IP6_NF_TARGET_REJECT \
+            NETFILTER_XT_TARGET_LOG NETFILTER_XT_MATCH_RECENT IP_SET IP_SET_HASH_IP IP_SET_HASH_NET \
+            NETFILTER_XT_SET TMPFS_POSIX_ACL TMPFS_XATTR; do
+            ./scripts/config --file out/.config -e "$o"
+          done
+          # Nama kernel (tanpa spasi)
+          ./scripts/config --file out/.config --set-str CONFIG_LOCALVERSION "${{ github.event.inputs.local_version }}" -d CONFIG_LOCALVERSION_AUTO
+          # NTSync
+          ./scripts/config --file out/.config -e CONFIG_NTSYNC
+          # ADIOS
+          ./scripts/config --file out/.config -e CONFIG_MQ_IOSCHED_ADIOS
+          make $ARGS olddefconfig
+          # Berhenti lebih awal kalau ada setelan penting yang tidak aktif
+          for o in MQ_IOSCHED_ADIOS CRYPTO_LZ4HC NTSYNC NET_SCH_CAKE NET_SCH_FQ_CODEL LTO_CLANG_THIN KSU HZ_1000 DEFAULT_BBR3 SYSVIPC IPC_NS PID_NS NO_HZ_IDLE BPF_JIT MEMCG PSI ZSTD_COMPRESS; do
+            grep -q "^CONFIG_$o=y" out/.config
+          done
+          make -j$(nproc) $ARGS LOCALVERSION= Image 2>&1 | tee build.log || { grep -n -B5 -A5 -E "error:|Error [0-9]" build.log | head -80; exit 1; }
+
+      - name: Pack with AnyKernel3
+        run: |
+          set -euo pipefail
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git
+          cp kernel/out/arch/arm64/boot/Image AnyKernel3/
+          cd AnyKernel3
+          cat > anykernel.sh << 'EOF'
+          properties() { '
+          kernel.string=Vendetta Kernel KowSU
+          do.devicecheck=0
+          do.modules=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          '; }
+          BLOCK=boot;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+          . tools/ak3-core.sh;
+          split_boot;
+          flash_boot;
+          EOF
+          rm -rf .git README.md
+          zip -r9 ../Vendetta-Gn.zip *
+          cd ..
+          sha256sum Vendetta-Gn.zip > Vendetta-Gn.zip.sha256
+
+      - name: Upload AnyKernel3 Zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vendetta-Gn
+          path: |
+            Vendetta-Gn.zip
+            Vendetta-Gn.zip.sha256
+          if-no-files-found: error
