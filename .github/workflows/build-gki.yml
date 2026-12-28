@@ -7,10 +7,24 @@ on:
         description: 'Branch Kernel GKI 5.10'
         required: true
         default: 'android12-5.10-lts'
+      local_version:
+        description: 'Suffix LOCALVERSION (tanpa spasi)'
+        required: true
+        default: '-android12-9-Vendetta'
+      fast_charge_mode:
+        description: 'Aktifkan hook Fast Charge (off by default saat boot)'
+        required: true
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+        default: 'false'
 
 jobs:
   build:
     runs-on: ubuntu-22.04
+    permissions:
+      contents: read
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -43,9 +57,10 @@ jobs:
         run: |
           curl -LSs "https://raw.githubusercontent.com/KOWX712/KernelSU/main/kernel/setup.sh" | bash -s main
 
-      - name: Patch Droidspaces, BBRv3, NTSync, ADIOS, Thermal Game Mode, TCP Fast Open
+      - name: Patch Droidspaces, BBRv3, NTSync, ADIOS, Thermal Game Mode, Fast Charge Hook, TCP Fast Open
         working-directory: kernel
         run: |
+          set -euo pipefail
           fetch() {
             git init -q "$1"
             git -C "$1" fetch -q --depth=1 "$2" "$3"
@@ -68,13 +83,13 @@ jobs:
           test -f block/adios.c
           grep -q 'adios.o' block/Makefile
           grep -q 'MQ_IOSCHED_ADIOS' block/Kconfig.iosched
-          # Thermal Game Mode (patch buatan sendiri, mati secara default)
+          # Thermal Game Mode + Fast Charge Hook (keduanya off by default saat boot)
           patch -p1 --forward --no-backup-if-mismatch << 'PATCH'
           diff --git a/drivers/thermal/gov_step_wise.c b/drivers/thermal/gov_step_wise.c
-          index 2ae7198d3..7afa8b7ac 100644
+          index 2ae7198d3..8f7c1a911 100644
           --- a/drivers/thermal/gov_step_wise.c
           +++ b/drivers/thermal/gov_step_wise.c
-          @@ -10,11 +10,20 @@
+          @@ -10,11 +10,27 @@
             * ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
             */
            
@@ -92,10 +107,17 @@ jobs:
           +static int game_offset_mc;
           +module_param(game_offset_mc, int, 0644);
           +
+          +/* Fast charge thermal hint: off by default, bounded offset for charger zones */
+          +#define FAST_CHARGE_OFFSET_MAX_MC 3000
+          +static bool fast_charge;
+          +module_param(fast_charge, bool, 0644);
+          +static int fast_charge_offset_mc;
+          +module_param(fast_charge_offset_mc, int, 0644);
+          +
            /*
             * If the temperature is higher than a trip point,
             *    a. if the trend is THERMAL_TREND_RAISING, use higher cooling
-          @@ -132,6 +141,15 @@ static void thermal_zone_trip_update(struct thermal_zone_device *tz, int trip)
+          @@ -132,12 +148,20 @@ static void thermal_zone_trip_update(struct thermal_zone_device *tz, int trip)
            
            	trend = get_tz_trend(tz, trip);
            
@@ -127,15 +149,27 @@ jobs:
       - name: Compile Kernel
         working-directory: kernel
         run: |
-          set -o pipefail
+          set -euo pipefail
           export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
           ARGS="O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-"
           make $ARGS gki_defconfig
           ./scripts/config --file out/.config -e CONFIG_KSU -d CONFIG_DEBUG_INFO_BTF -d CONFIG_LTO_CLANG_FULL -e CONFIG_LTO_CLANG_THIN
           # 1000 Hz
           ./scripts/config --file out/.config -d CONFIG_HZ_250 -e CONFIG_HZ_1000
-          # BBRv3 sebagai default + FQ
-          ./scripts/config --file out/.config -e CONFIG_TCP_CONG_ADVANCED -e CONFIG_TCP_CONG_BBR3 -e CONFIG_DEFAULT_BBR3 -e CONFIG_NET_SCH_FQ
+          # Tickless Kernel (NO_HZ_IDLE) & BPF JIT untuk efisiensi daya & kecepatan sistem
+          ./scripts/config --file out/.config -e CONFIG_NO_HZ_IDLE -e CONFIG_NO_HZ -e CONFIG_BPF_JIT -e CONFIG_BPF_JIT_ALWAYS_ON
+          # Memory Management Tweaks: MEMCG & Android LMK (PSI) untuk mencegah RAM overuse & menjaga stabilitas
+          ./scripts/config --file out/.config -e CONFIG_MEMCG -e CONFIG_MEMCG_SWAP -e CONFIG_PSI -e CONFIG_ANDROID_LOW_MEMORY_KILLER -e CONFIG_VM_EVENT_COUNTERS
+          # Gaming: ZRAM & ZSTD/LZ4HC tweaks
+          ./scripts/config --file out/.config -e CONFIG_ZRAM -e CONFIG_ZRAM_WRITEBACK -e CONFIG_ZSMALLOC_STAT -e CONFIG_ZSTD_COMPRESS -e CONFIG_CRYPTO_LZ4HC -e CONFIG_ZRAM_DEF_COMP_LZ4HC
+          # Gaming: Matikan debug/tracing overhead di hot-path scheduler & kernel
+          ./scripts/config --file out/.config -d CONFIG_DEBUG_KERNEL -d CONFIG_SCHED_DEBUG -d CONFIG_FTRACE
+          # Gaming: Input / Controller / Gamepad latency & dukungan penuh
+          ./scripts/config --file out/.config -e CONFIG_INPUT_EVDEV -e CONFIG_HID_SONY -e CONFIG_HID_MICROSOFT -e CONFIG_HID_NINTENDO -e CONFIG_JOYSTICK_XPAD
+          # Stabilitas MediaTek (Helio G99, dll): Gunakan default GKI RCU (matikan RCU_NOCB_CPU & RCU_BOOST kustom yang memicu RCU stall / random reboot)
+          ./scripts/config --file out/.config -d CONFIG_RCU_NOCB_CPU -d CONFIG_RCU_BOOST
+          # BBRv3 sebagai default + FQ / FQ_CODEL / CAKE (anti-bufferbloat gaming)
+          ./scripts/config --file out/.config -e CONFIG_TCP_CONG_ADVANCED -e CONFIG_TCP_CONG_BBR3 -e CONFIG_DEFAULT_BBR3 -e CONFIG_NET_SCH_FQ -e CONFIG_NET_SCH_FQ_CODEL -e CONFIG_DEFAULT_FQ -e CONFIG_NET_SCH_CAKE
           # Droidspaces
           for o in SYSVIPC POSIX_MQUEUE IPC_NS PID_NS DEVTMPFS USER_NS NETFILTER_XT_MATCH_ADDRTYPE \
             IP6_NF_NAT IP6_NF_TARGET_MASQUERADE MACVLAN IP_NF_TARGET_REJECT IP6_NF_TARGET_REJECT \
@@ -143,23 +177,22 @@ jobs:
             NETFILTER_XT_SET TMPFS_POSIX_ACL TMPFS_XATTR; do
             ./scripts/config --file out/.config -e "$o"
           done
-          # Nama kernel (ganti "Vendetta" kalau mau, tanpa spasi)
-          ./scripts/config --file out/.config --set-str CONFIG_LOCALVERSION "-android12-9-Vendetta" -d CONFIG_LOCALVERSION_AUTO
-          # NTSync + CAKE
-          ./scripts/config --file out/.config -e CONFIG_NTSYNC -e CONFIG_NET_SCH_CAKE
-          # LZ4HC
-          ./scripts/config --file out/.config -e CONFIG_CRYPTO_LZ4HC
+          # Nama kernel (tanpa spasi)
+          ./scripts/config --file out/.config --set-str CONFIG_LOCALVERSION "${{ github.event.inputs.local_version }}" -d CONFIG_LOCALVERSION_AUTO
+          # NTSync
+          ./scripts/config --file out/.config -e CONFIG_NTSYNC
           # ADIOS
           ./scripts/config --file out/.config -e CONFIG_MQ_IOSCHED_ADIOS
           make $ARGS olddefconfig
           # Berhenti lebih awal kalau ada setelan penting yang tidak aktif
-          for o in MQ_IOSCHED_ADIOS CRYPTO_LZ4HC NTSYNC NET_SCH_CAKE LTO_CLANG_THIN KSU HZ_1000 DEFAULT_BBR3 SYSVIPC IPC_NS PID_NS; do
-            grep "^CONFIG_$o=y" out/.config
+          for o in MQ_IOSCHED_ADIOS CRYPTO_LZ4HC NTSYNC NET_SCH_CAKE NET_SCH_FQ_CODEL LTO_CLANG_THIN KSU HZ_1000 DEFAULT_BBR3 SYSVIPC IPC_NS PID_NS NO_HZ_IDLE BPF_JIT MEMCG PSI ZSTD_COMPRESS; do
+            grep -q "^CONFIG_$o=y" out/.config
           done
           make -j$(nproc) $ARGS LOCALVERSION= Image 2>&1 | tee build.log || { grep -n -B5 -A5 -E "error:|Error [0-9]" build.log | head -80; exit 1; }
 
       - name: Pack with AnyKernel3
         run: |
+          set -euo pipefail
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git
           cp kernel/out/arch/arm64/boot/Image AnyKernel3/
           cd AnyKernel3
@@ -181,9 +214,14 @@ jobs:
           EOF
           rm -rf .git README.md
           zip -r9 ../Vendetta-Gn.zip *
+          cd ..
+          sha256sum Vendetta-Gn.zip > Vendetta-Gn.zip.sha256
 
       - name: Upload AnyKernel3 Zip
         uses: actions/upload-artifact@v4
         with:
           name: Vendetta-Gn
-          path: Vendetta-Gn.zip
+          path: |
+            Vendetta-Gn.zip
+            Vendetta-Gn.zip.sha256
+          if-no-files-found: error
