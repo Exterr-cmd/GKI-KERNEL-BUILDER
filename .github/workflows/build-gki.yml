@@ -88,12 +88,14 @@ jobs:
             NETFILTER_XT_SET TMPFS_POSIX_ACL TMPFS_XATTR; do
             ./scripts/config --file out/.config -e "$o"
           done
+          # Nama kernel (ganti "Vendetta" kalau mau, tanpa spasi)
+          ./scripts/config --file out/.config --set-str CONFIG_LOCALVERSION "-android12-9-Vendetta" -d CONFIG_LOCALVERSION_AUTO
           make $ARGS olddefconfig
           # Berhenti lebih awal kalau ada setelan penting yang tidak aktif
           for o in LTO_CLANG_THIN KSU HZ_1000 DEFAULT_BBR3 SYSVIPC IPC_NS PID_NS; do
             grep "^CONFIG_$o=y" out/.config
           done
-          make -j$(nproc) $ARGS Image 2>&1 | tee build.log || { grep -n -B5 -A5 -E "error:|Error [0-9]" build.log | head -80; exit 1; }
+          make -j$(nproc) $ARGS LOCALVERSION= Image 2>&1 | tee build.log || { grep -n -B5 -A5 -E "error:|Error [0-9]" build.log | head -80; exit 1; }
 
       - name: Pack with AnyKernel3
         run: |
@@ -102,7 +104,7 @@ jobs:
           cd AnyKernel3
           cat > anykernel.sh << 'EOF'
           properties() { '
-          kernel.string=GKI 5.10 KowSU Gaming
+          kernel.string=Vendetta Kernel KowSU
           do.devicecheck=0
           do.modules=0
           do.cleanup=1
