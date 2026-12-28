@@ -29,18 +29,21 @@ jobs:
       - name: Download AOSP Clang (r416183b)
         run: |
           mkdir -p clang
-          wget -q https://googlesource.com
+          CLANG_URL="https://googlesource.com"
+          wget -q "$CLANG_URL"
           tar -xzf clang-r416183b.tar.gz -C clang/
           rm clang-r416183b.tar.gz
 
       - name: Clone GKI 5.10 Kernel Source
         run: |
-          git clone --depth=1 -b ${{ github.event.inputs.kernel_branch }} https://googlesource.com kernel
+          KERNEL_URL="https://googlesource.com"
+          git clone --depth=1 -b ${{ github.event.inputs.kernel_branch }} "$KERNEL_URL" kernel
 
       - name: Integrate KowSU
         working-directory: kernel
         run: |
-          curl -LSs "https://githubusercontent.com" | bash -s main
+          KOWSU_URL="https://githubusercontent.com"
+          curl -LSs "$KOWSU_URL" | bash -s main
 
       - name: Compile Kernel
         working-directory: kernel
@@ -53,7 +56,8 @@ jobs:
 
       - name: Pack with AnyKernel3
         run: |
-          git clone --depth=1 https://github.com
+          AK3_URL="https://github.com"
+          git clone --depth=1 "$AK3_URL"
           cp kernel/out/arch/arm64/boot/Image AnyKernel3/
           cd AnyKernel3
           rm -rf .git README.md
