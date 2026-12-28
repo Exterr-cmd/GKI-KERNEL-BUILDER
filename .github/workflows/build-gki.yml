@@ -43,21 +43,79 @@ jobs:
         run: |
           curl -LSs "https://raw.githubusercontent.com/KOWX712/KernelSU/main/kernel/setup.sh" | bash -s main
 
+      - name: Patch Droidspaces, BBRv3, TCP Fast Open
+        working-directory: kernel
+        run: |
+          fetch() {
+            git init -q "$1"
+            git -C "$1" fetch -q --depth=1 "$2" "$3"
+            git -C "$1" checkout -q FETCH_HEAD
+          }
+          fetch ../ds https://github.com/ravindu644/Droidspaces-OSS c071f8ade1d64ac6815235c6a688ec2e2f76f30d
+          fetch ../wk https://github.com/WildKernels/kernel_patches 9200df190a872d735d2c8ea41c691926bb094539
+          D=../ds/Documentation/resources/kernel-patches/GKI/below-kernel-6.12
+          for p in "$D"/001*6_7_8.patch "$D"/002*.patch ../wk/common/bbrv3/0001-net-tcp-backport-BBRv3-to-android12-5.10-lts.patch; do
+            patch -p1 -F2 --forward --no-backup-if-mismatch < "$p"
+          done
+          # TCP Fast Open: aktif untuk client dan server (nilai 3)
+          sed -i 's/sysctl_tcp_fastopen = TFO_CLIENT_ENABLE;/sysctl_tcp_fastopen = TFO_CLIENT_ENABLE | TFO_SERVER_ENABLE;/' net/ipv4/tcp_ipv4.c
+          grep -q 'TFO_CLIENT_ENABLE | TFO_SERVER_ENABLE' net/ipv4/tcp_ipv4.c
+
+      - name: Tambah Swap
+        run: |
+          sudo fallocate -l 8G /mnt/swap-extra
+          sudo chmod 600 /mnt/swap-extra
+          sudo mkswap /mnt/swap-extra
+          sudo swapon /mnt/swap-extra
+          free -h
+
       - name: Compile Kernel
         working-directory: kernel
         run: |
+          set -o pipefail
           export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
           ARGS="O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-"
           make $ARGS gki_defconfig
-          ./scripts/config --file out/.config -e CONFIG_KSU -d CONFIG_DEBUG_INFO_BTF
+          ./scripts/config --file out/.config -e CONFIG_KSU -d CONFIG_DEBUG_INFO_BTF -d CONFIG_LTO_CLANG_FULL -e CONFIG_LTO_CLANG_THIN
+          # 1000 Hz
+          ./scripts/config --file out/.config -d CONFIG_HZ_250 -e CONFIG_HZ_1000
+          # BBRv3 sebagai default + FQ
+          ./scripts/config --file out/.config -e CONFIG_TCP_CONG_ADVANCED -e CONFIG_TCP_CONG_BBR3 -e CONFIG_DEFAULT_BBR3 -e CONFIG_NET_SCH_FQ
+          # Droidspaces
+          for o in SYSVIPC POSIX_MQUEUE IPC_NS PID_NS DEVTMPFS USER_NS NETFILTER_XT_MATCH_ADDRTYPE \
+            IP6_NF_NAT IP6_NF_TARGET_MASQUERADE MACVLAN IP_NF_TARGET_REJECT IP6_NF_TARGET_REJECT \
+            NETFILTER_XT_TARGET_LOG NETFILTER_XT_MATCH_RECENT IP_SET IP_SET_HASH_IP IP_SET_HASH_NET \
+            NETFILTER_XT_SET TMPFS_POSIX_ACL TMPFS_XATTR; do
+            ./scripts/config --file out/.config -e "$o"
+          done
           make $ARGS olddefconfig
-          make -j$(nproc --all) $ARGS Image
+          # Berhenti lebih awal kalau ada setelan penting yang tidak aktif
+          for o in LTO_CLANG_THIN KSU HZ_1000 DEFAULT_BBR3 SYSVIPC IPC_NS PID_NS; do
+            grep "^CONFIG_$o=y" out/.config
+          done
+          make -j$(nproc) $ARGS Image 2>&1 | tee build.log || { grep -n -B5 -A5 -E "error:|Error [0-9]" build.log | head -80; exit 1; }
 
       - name: Pack with AnyKernel3
         run: |
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git
           cp kernel/out/arch/arm64/boot/Image AnyKernel3/
           cd AnyKernel3
+          cat > anykernel.sh << 'EOF'
+          properties() { '
+          kernel.string=GKI 5.10 KowSU Gaming
+          do.devicecheck=0
+          do.modules=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          '; }
+          BLOCK=boot;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+          . tools/ak3-core.sh;
+          split_boot;
+          flash_boot;
+          EOF
           rm -rf .git README.md
           zip -r9 ../GKI-5.10-KowSU.zip *
 
