@@ -43,7 +43,7 @@ jobs:
         run: |
           curl -LSs "https://raw.githubusercontent.com/KOWX712/KernelSU/main/kernel/setup.sh" | bash -s main
 
-      - name: Patch Droidspaces, BBRv3, TCP Fast Open
+      - name: Patch Droidspaces, BBRv3, NTSync, TCP Fast Open
         working-directory: kernel
         run: |
           fetch() {
@@ -56,6 +56,10 @@ jobs:
           D=../ds/Documentation/resources/kernel-patches/GKI/below-kernel-6.12
           for p in "$D"/001*6_7_8.patch "$D"/002*.patch ../wk/common/bbrv3/0001-net-tcp-backport-BBRv3-to-android12-5.10-lts.patch; do
             patch -p1 -F2 --forward --no-backup-if-mismatch < "$p"
+          done
+          # NTSync (untuk Wine/Winlator yang mendukung)
+          for p in ntsync_base.patch ntsync_compat_android12-5.10.patch; do
+            patch -p1 -F2 --forward --no-backup-if-mismatch < "../wk/common/ntsync/$p"
           done
           # TCP Fast Open: aktif untuk client dan server (nilai 3)
           sed -i 's/sysctl_tcp_fastopen = TFO_CLIENT_ENABLE;/sysctl_tcp_fastopen = TFO_CLIENT_ENABLE | TFO_SERVER_ENABLE;/' net/ipv4/tcp_ipv4.c
@@ -90,9 +94,13 @@ jobs:
           done
           # Nama kernel (ganti "Vendetta" kalau mau, tanpa spasi)
           ./scripts/config --file out/.config --set-str CONFIG_LOCALVERSION "-android12-9-Vendetta" -d CONFIG_LOCALVERSION_AUTO
+          # NTSync + CAKE
+          ./scripts/config --file out/.config -e CONFIG_NTSYNC -e CONFIG_NET_SCH_CAKE
+          # LZ4HC
+          ./scripts/config --file out/.config -e CONFIG_CRYPTO_LZ4HC
           make $ARGS olddefconfig
           # Berhenti lebih awal kalau ada setelan penting yang tidak aktif
-          for o in LTO_CLANG_THIN KSU HZ_1000 DEFAULT_BBR3 SYSVIPC IPC_NS PID_NS; do
+          for o in CRYPTO_LZ4HC NTSYNC NET_SCH_CAKE LTO_CLANG_THIN KSU HZ_1000 DEFAULT_BBR3 SYSVIPC IPC_NS PID_NS; do
             grep "^CONFIG_$o=y" out/.config
           done
           make -j$(nproc) $ARGS LOCALVERSION= Image 2>&1 | tee build.log || { grep -n -B5 -A5 -E "error:|Error [0-9]" build.log | head -80; exit 1; }
@@ -119,10 +127,10 @@ jobs:
           flash_boot;
           EOF
           rm -rf .git README.md
-          zip -r9 ../GKI-5.10-KowSU.zip *
+          zip -r9 ../Vendetta-Gn.zip *
 
       - name: Upload AnyKernel3 Zip
         uses: actions/upload-artifact@v4
         with:
-          name: GKI-5.10-KowSU
-          path: GKI-5.10-KowSU.zip
+          name: Vendetta-Gn
+          path: Vendetta-Gn.zip
