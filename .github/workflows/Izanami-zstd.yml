@@ -1,0 +1,869 @@
+name: Build kaelljagobgt
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: "Repo source kernel (owner/nama)"
+        required: true
+        default: "kaelljjrimek969/kernel-a12-5.10"
+      source_ref:
+        description: "Branch source kernel"
+        required: true
+        default: "test"
+      defconfig:
+        description: "Defconfig (isi sesuai source, mis. gki_defconfig)"
+        required: true
+        default: "gki_defconfig"
+      lto_mode:
+        description: "LTO mode (hindari none di GKI: CFI ikut mati, modul vendor bisa gagal load)"
+        type: choice
+        default: "thin"
+        options:
+          - thin
+          - keep
+          - full
+          - none
+      ksu_enable:
+        description: "Integrasi root (KernelSU Next)"
+        type: boolean
+        default: true
+      ksu_ref_mode:
+        description: "Versi root: branch = commit terbaru (HEAD branch next, paling baru), tag = rilis bertag terbaru (lebih stabil)"
+        type: choice
+        default: "branch"
+        options:
+          - branch
+          - tag
+      kaelltzyy_default:
+        description: "Jadikan governor kaelltzyy sebagai default"
+        type: boolean
+        default: false
+      brutal_tuning:
+        description: "Tuning gaming brutal (sched latency, BBR, dll). Matikan kalau bootloop untuk bisect"
+        type: boolean
+        default: true
+      teo_idle:
+        description: "CPUIdle governor TEO (latensi wake-up lebih rendah). Nonaktif kalau SoC pakai idle governor vendor"
+        type: boolean
+        default: true
+      polly:
+        description: "Polly loop optimizer di KCFLAGS (otomatis dilewati kalau clang tidak support)"
+        type: boolean
+        default: false
+      idle_limit:
+        description: "Game mode batasi deep idle (cpu_dma_latency 100us saat governor kaelltzyy aktif)"
+        type: boolean
+        default: true
+      uclamp_top_app:
+        description: "Uclamp min default 700 untuk cgroup top-app (dilewati dengan warning kalau pola tidak cocok)"
+        type: boolean
+        default: true
+      gaming_a:
+        description: "Paket A (aman): GENTLE_FAIR_SLEEPERS off, schedutil 250us, printk senyap, mem boost 16MB, ZRAM writeback, uclamp top-app 700"
+        type: boolean
+        default: true
+      gaming_b:
+        description: "Paket B (eksperimental): tuning angka jaringan/softirq, scheduler, memori, I/O. Matikan kalau bootloop untuk bisect"
+        type: boolean
+        default: true
+      ksm_wbt_off:
+        description: "Matikan KSM dan WBT (writeback throttling)"
+        type: boolean
+        default: true
+      net_tweak:
+        description: "TCP_NODELAY dipaksa, tcp_rmem/tcp_wmem dinaikkan, RPS/XPS dipastikan aktif"
+        type: boolean
+        default: true
+
+env:
+  KERNEL_NAME: Izanami-Experimental
+  # Nama yang tampil di HP (uname -r)
+  KERNEL_LOCALVERSION: Izanami-Experimental
+  ARCH: arm64
+  # Root: KernelSU Next (KernelSU-Next/KernelSU-Next)
+  # Versi ditentukan input ksu_ref_mode:
+  #   branch = HEAD branch next (commit terbaru / paling baru)
+  #   tag    = rilis bertag terbaru (lebih stabil)
+  # KSU_REF diisi manual = menimpa keduanya (tag/branch/commit tertentu, mis. kalau versi terbaru gagal build)
+  KSU_REPO: KernelSU-Next/KernelSU-Next
+  KSU_BRANCH: next
+  KSU_HEAD: next
+  KSU_REF: ""
+  ANYKERNEL_REPO: https://github.com/osm0sis/AnyKernel3
+  TZ: Asia/Jakarta
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.source_repo }}
+          ref: ${{ inputs.source_ref }}
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: Maksimalkan ruang disk + swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo swapoff -a || true
+          sudo rm -f /swapfile
+          sudo fallocate -l 16G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          df -h /
+          free -h
+
+      - name: Install dependensi
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache curl flex git libelf-dev libssl-dev \
+            libncurses-dev lz4 python3 rsync unzip zip xz-utils zstd cpio \
+            libarchive-tools device-tree-compiler
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ inputs.source_repo }}-${{ inputs.source_ref }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ inputs.source_repo }}-${{ inputs.source_ref }}-
+
+      - name: Download Neutron clang
+        run: |
+          mkdir -p "$HOME/neutron"
+          cd "$HOME/neutron"
+          bash <(curl -s https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman) -S
+          echo "$HOME/neutron/bin" >> "$GITHUB_PATH"
+          "$HOME/neutron/bin/clang" --version | head -n1
+
+      - name: "Integrasi KernelSU Next"
+        if: ${{ inputs.ksu_enable }}
+        run: |
+          test -d drivers || { echo "Bukan di root source kernel: $(pwd)"; ls -la; exit 1; }
+          # REF: override manual > (mode branch ? HEAD branch utama : kosong = tag terbaru/stabil)
+          if [ -n "$KSU_REF" ]; then REF="$KSU_REF"
+          elif [ "${{ inputs.ksu_ref_mode }}" = "branch" ]; then REF="$KSU_HEAD"
+          else REF=""; fi
+          echo "Ref: '${REF:-tag terbaru (stabil)}'"
+          curl -fLSs "https://raw.githubusercontent.com/${KSU_REPO}/${KSU_BRANCH}/kernel/setup.sh" | bash -s ${REF}
+          # Pastikan setup.sh benar-benar memasang driver (setup.sh yang gagal bisa diam-diam tidak berbuat apa-apa)
+          test -e drivers/kernelsu || { echo "::error::drivers/kernelsu tidak ada: integrasi KernelSU Next gagal (cek repo/branch/ref)"; exit 1; }
+          # Cetak versi yang benar-benar terpasang
+          KSU_ROOT="$(dirname "$(readlink -f drivers/kernelsu)")"
+          echo "--- versi KernelSU Next yang terpasang ---"
+          git -C "$KSU_ROOT" remote get-url origin 2>/dev/null || true
+          git -C "$KSU_ROOT" describe --tags --always 2>/dev/null || true
+          git -C "$KSU_ROOT" log -1 --format='%h %ad %s' --date=short 2>/dev/null || true
+          ls -la
+          echo "--- direktori KernelSU di drivers ---"
+          ls -la drivers | grep -i -E "kernelsu|ksu" || true
+
+      - name: Tambah governor Kaelltzyy
+        run: |
+          cat > drivers/cpufreq/cpufreq_kaelltzyy.c <<'EOF'
+          // SPDX-License-Identifier: GPL-2.0-only
+          /*
+           * Governor Kaelltzyy (fork dari governor performance)
+           */
+          #include <linux/cpufreq.h>
+          #include <linux/init.h>
+          #include <linux/module.h>
+          #include <linux/mutex.h>
+          #include <linux/pm_qos.h>
+          #include <linux/swap.h>
+          #include <linux/writeback.h>
+          #include <linux/fs.h>
+
+          #ifdef KAELLTZYY_VM_GAME
+          /* Tunable VM sementara saat game mode (dikembalikan saat governor diganti) */
+          #define KAELLTZYY_SWAPPINESS		10
+          #define KAELLTZYY_VFS_PRESSURE		30
+          #define KAELLTZYY_DIRTY_RATIO		20
+          #define KAELLTZYY_DIRTY_BG_RATIO	10
+          static int saved_swappiness, saved_vfs_pressure, saved_dirty_ratio, saved_dirty_bg_ratio;
+          #endif
+
+          /* Tunable scheduler (non-static di kernel/sched/fair.c) */
+          extern unsigned int sysctl_sched_latency;
+          extern unsigned int sysctl_sched_min_granularity;
+          extern unsigned int sysctl_sched_wakeup_granularity;
+
+          #ifdef KAELLTZYY_NR_MIGRATE
+          /* Hanya dipakai kalau patch const_debug berhasil (lihat step tuning) */
+          extern unsigned int sysctl_sched_nr_migrate;
+          #define KAELLTZYY_SCHED_NR_MIGRATE	4U
+          static unsigned int saved_nr_migrate;
+          #endif
+
+          /* Nilai scheduler saat mode game aktif (ns) */
+          #define KAELLTZYY_SCHED_LATENCY		3000000U
+          #define KAELLTZYY_SCHED_MIN_GRAN	400000U
+          #define KAELLTZYY_SCHED_WAKEUP_GRAN	500000U
+
+          static DEFINE_MUTEX(kaelltzyy_lock);
+          static unsigned int kaelltzyy_users;	/* jumlah policy yang memakai governor ini */
+          static unsigned int saved_latency, saved_min_gran, saved_wakeup_gran;
+
+          #ifdef KAELLTZYY_IDLE_LIMIT
+          /* Batas latensi wake-up CPU (us): core tidak masuk deep idle saat game */
+          #define KAELLTZYY_IDLE_LATENCY_US	100
+          static struct pm_qos_request kaelltzyy_qos;
+          #endif
+
+          static void kaelltzyy_game_on(void)
+          {
+              saved_latency = sysctl_sched_latency;
+              saved_min_gran = sysctl_sched_min_granularity;
+              saved_wakeup_gran = sysctl_sched_wakeup_granularity;
+              sysctl_sched_latency = KAELLTZYY_SCHED_LATENCY;
+              sysctl_sched_min_granularity = KAELLTZYY_SCHED_MIN_GRAN;
+              sysctl_sched_wakeup_granularity = KAELLTZYY_SCHED_WAKEUP_GRAN;
+          #ifdef KAELLTZYY_NR_MIGRATE
+              saved_nr_migrate = sysctl_sched_nr_migrate;
+              sysctl_sched_nr_migrate = KAELLTZYY_SCHED_NR_MIGRATE;
+          #endif
+          #ifdef KAELLTZYY_VM_GAME
+              saved_swappiness = vm_swappiness;
+              saved_vfs_pressure = sysctl_vfs_cache_pressure;
+              saved_dirty_ratio = vm_dirty_ratio;
+              saved_dirty_bg_ratio = dirty_background_ratio;
+              vm_swappiness = KAELLTZYY_SWAPPINESS;
+              sysctl_vfs_cache_pressure = KAELLTZYY_VFS_PRESSURE;
+              vm_dirty_ratio = KAELLTZYY_DIRTY_RATIO;
+              dirty_background_ratio = KAELLTZYY_DIRTY_BG_RATIO;
+          #endif
+          #ifdef KAELLTZYY_IDLE_LIMIT
+              cpu_latency_qos_add_request(&kaelltzyy_qos, KAELLTZYY_IDLE_LATENCY_US);
+          #endif
+              pr_info("kaelltzyy: mode game ON\n");
+          }
+
+          static void kaelltzyy_game_off(void)
+          {
+              sysctl_sched_latency = saved_latency;
+              sysctl_sched_min_granularity = saved_min_gran;
+              sysctl_sched_wakeup_granularity = saved_wakeup_gran;
+          #ifdef KAELLTZYY_NR_MIGRATE
+              sysctl_sched_nr_migrate = saved_nr_migrate;
+          #endif
+          #ifdef KAELLTZYY_VM_GAME
+              vm_swappiness = saved_swappiness;
+              sysctl_vfs_cache_pressure = saved_vfs_pressure;
+              vm_dirty_ratio = saved_dirty_ratio;
+              dirty_background_ratio = saved_dirty_bg_ratio;
+          #endif
+          #ifdef KAELLTZYY_IDLE_LIMIT
+              if (cpu_latency_qos_request_active(&kaelltzyy_qos))
+                  cpu_latency_qos_remove_request(&kaelltzyy_qos);
+          #endif
+              pr_info("kaelltzyy: mode game OFF, scheduler dikembalikan\n");
+          }
+
+          static void cpufreq_gov_kaelltzyy_limits(struct cpufreq_policy *policy)
+          {
+              pr_debug("kaelltzyy: setting to %u kHz\n", policy->max);
+              __cpufreq_driver_target(policy, policy->max, CPUFREQ_RELATION_H);
+          }
+
+          /*
+           * Governor dipilih = mode game mulai: scheduler dirapatkan.
+           * Governor diganti = scheduler dikembalikan ke nilai semula.
+           * Ada satu start/stop per policy (cluster), jadi pakai penghitung.
+           * (Compaction sengaja dihapus: penyebab hitch saat governor sering dipindah.)
+           */
+          static int cpufreq_gov_kaelltzyy_start(struct cpufreq_policy *policy)
+          {
+              mutex_lock(&kaelltzyy_lock);
+              if (kaelltzyy_users++ == 0)
+                  kaelltzyy_game_on();
+              mutex_unlock(&kaelltzyy_lock);
+              return 0;
+          }
+
+          static void cpufreq_gov_kaelltzyy_stop(struct cpufreq_policy *policy)
+          {
+              mutex_lock(&kaelltzyy_lock);
+              if (kaelltzyy_users && --kaelltzyy_users == 0)
+                  kaelltzyy_game_off();
+              mutex_unlock(&kaelltzyy_lock);
+          }
+
+          static struct cpufreq_governor cpufreq_gov_kaelltzyy = {
+              .name   = "kaelltzyy",
+              .owner  = THIS_MODULE,
+              .flags  = CPUFREQ_GOV_STRICT_TARGET,
+              .start  = cpufreq_gov_kaelltzyy_start,
+              .stop   = cpufreq_gov_kaelltzyy_stop,
+              .limits = cpufreq_gov_kaelltzyy_limits,
+          };
+
+          #ifdef CONFIG_CPU_FREQ_DEFAULT_GOV_KAELLTZYY
+          struct cpufreq_governor *cpufreq_default_governor(void)
+          {
+              return &cpufreq_gov_kaelltzyy;
+          }
+          #endif
+
+          MODULE_AUTHOR("Kaell");
+          MODULE_DESCRIPTION("CPUfreq policy governor 'kaelltzyy'");
+          MODULE_LICENSE("GPL");
+
+          cpufreq_governor_init(cpufreq_gov_kaelltzyy);
+          cpufreq_governor_exit(cpufreq_gov_kaelltzyy);
+          EOF
+
+          # Makefile
+          sed -i '/cpufreq_performance.o/a obj-$(CONFIG_CPU_FREQ_GOV_KAELLTZYY)\t+= cpufreq_kaelltzyy.o' drivers/cpufreq/Makefile
+          grep -n kaelltzyy drivers/cpufreq/Makefile
+
+          # Kconfig
+          python3 - <<'PY'
+          p = "drivers/cpufreq/Kconfig"
+          s = open(p).read()
+          gov = ("config CPU_FREQ_GOV_KAELLTZYY\n"
+                 "\ttristate \"'kaelltzyy' governor\"\n"
+                 "\thelp\n"
+                 "\t  Governor Kaelltzyy, fork dari governor performance.\n\n")
+          dflt = ("config CPU_FREQ_DEFAULT_GOV_KAELLTZYY\n"
+                  "\tbool \"kaelltzyy\"\n"
+                  "\tselect CPU_FREQ_GOV_KAELLTZYY\n"
+                  "\thelp\n"
+                  "\t  Pakai governor 'kaelltzyy' sebagai default.\n\n")
+          a = "config CPU_FREQ_GOV_PERFORMANCE\n"
+          b = "config CPU_FREQ_DEFAULT_GOV_PERFORMANCE\n"
+          assert a in s and b in s, "marker Kconfig tidak ketemu"
+          s = s.replace(a, gov + a, 1).replace(b, dflt + b, 1)
+          open(p, "w").write(s)
+          PY
+          grep -n -i kaelltzyy drivers/cpufreq/Kconfig
+
+      - name: Default VM + ZRAM
+        env:
+          GAMING_A: ${{ inputs.gaming_a }}
+        run: |
+          python3 - <<'PY'
+          import re, os
+          def patch(path, pattern, repl, label, count=1):
+              try:
+                  s = open(path).read()
+              except FileNotFoundError:
+                  print(f"::warning::{label}: {path} tidak ada"); return
+              n, k = re.subn(pattern, repl, s, count=count, flags=re.S)
+              if k == 0:
+                  print(f"::warning::{label}: pola tidak ketemu di {path}"); return
+              open(path, "w").write(n); print(f"OK {label}")
+
+          # Dirty ratio 10%, background 5%
+          patch("mm/page-writeback.c", r"int vm_dirty_ratio = \d+;", "int vm_dirty_ratio = 10;", "dirty_ratio")
+          patch("mm/page-writeback.c", r"int dirty_background_ratio = \d+;", "int dirty_background_ratio = 5;", "dirty_background_ratio")
+          # Writeback interval 3s, expire 5s (centisecs)
+          patch("mm/page-writeback.c", r"(dirty_writeback_interval\s*=\s*)[^;]+;", r"\g<1>3 * 100;", "writeback_interval")
+          patch("mm/page-writeback.c", r"(dirty_expire_interval\s*=\s*)[^;]+;", r"\g<1>5 * 100;", "dirty_expire")
+          # VFS cache pressure 50
+          patch("fs/dcache.c", r"(sysctl_vfs_cache_pressure\s+__read_mostly\s*=\s*)\d+;", r"\g<1>50;", "vfs_cache_pressure")
+          # Swappiness default 35
+          patch("mm/vmscan.c", r"int vm_swappiness = \d+;", "int vm_swappiness = 35;", "swappiness_default")
+          # Min free kbytes +5 MB
+          patch("mm/page_alloc.c",
+                r"(new_min_free_kbytes\s*=\s*int_sqrt\(lowmem_kbytes\s*\*\s*16\);)",
+                r"\g<1>\n\tnew_min_free_kbytes += 5120;", "min_free_kbytes")
+
+          # Watermark scale 30: kswapd bangun lebih awal, kurangi direct reclaim (stutter)
+          patch("mm/page_alloc.c", r"(int watermark_scale_factor\s*=\s*)\d+;", r"\g<1>30;", "watermark_scale_factor")
+          # Watermark boost off: kswapd tidak agresif reclaim berlebihan setelah fragmentasi
+          patch("mm/page_alloc.c", r"(int watermark_boost_factor[^=;]*=\s*)\d+;", r"\g<1>0;", "watermark_boost_factor")
+          # Tanpa dump semua task saat OOM (hindari stall panjang)
+          patch("mm/oom_kill.c", r"(int sysctl_oom_dump_tasks\s*=\s*)\d+;", r"\g<1>0;", "oom_dump_tasks")
+          # max_map_count 262144: game besar (Unity/Unreal) tidak mentok limit mmap
+          patch("include/linux/mm.h",
+                r"(#define DEFAULT_MAX_MAP_COUNT\s+)\(USHRT_MAX - MAPCOUNT_ELF_CORE_MARGIN\)",
+                r"\g<1>262144", "max_map_count")
+          # Read-ahead I/O 512KB (default 128KB): loading asset/map game lebih cepat
+          # ZRAM: paksa zstd walau Android/vendor menulis algoritma lain (fallback aman kalau zstd tidak tersedia)
+          # (cocok untuk strcpy maupun strlcpy; di 5.10 biasanya strlcpy(..., sizeof(compressor)))
+          patch("drivers/block/zram/zram_drv.c",
+                r'str[l]?cpy\(zram->compressor,\s*compressor(?:,\s*sizeof\([^)]*\))?\);',
+                'strlcpy(zram->compressor, zcomp_available_algorithm("zstd") ? "zstd" : compressor, sizeof(zram->compressor));',
+                "zram_force_zstd")
+          # ZRAM default: di 5.10 default_compressor di-hardcode "lzo-rle" (Kconfig ZRAM_DEF_COMP_* baru ada
+          # di kernel yang lebih baru, jadi -e ZRAM_DEF_COMP_ZSTD tidak berefek). Ganti langsung di source.
+          patch("drivers/block/zram/zram_drv.c",
+                r'(static const char \*default_compressor\s*=\s*)(?:"[^"]*"|CONFIG_ZRAM_DEF_COMP);',
+                r'\g<1>"zstd";', "zram_default_zstd")
+          # Page cluster 0: tanpa swap readahead (percuma di zram)
+          patch("mm/swap.c", r"page_cluster = \d+;", "page_cluster = 0;", "page_cluster", count=0)
+
+          # === Paket A: mem boost + per-CPU page + kswapd + MGLRU ===
+          if os.environ.get("GAMING_A") == "true":
+              patch("mm/page_alloc.c",
+                    r"(new_min_free_kbytes \+= )5120;",
+                    r"\g<1>16384;", "min_free_boost_16m")
+          PY
+          echo "--- zram compressor di source ---"
+          grep -n "default_compressor\|zram->compressor" drivers/block/zram/zram_drv.c || true
+
+      - name: Tuning gaming brutal (source scheduler)
+        if: ${{ inputs.brutal_tuning }}
+        run: |
+          python3 - <<'PY'
+          import re, os
+          def patch(paths, pattern, repl, label):
+              done = False
+              for path in paths:
+                  try:
+                      s = open(path).read()
+                  except FileNotFoundError:
+                      continue
+                  n, k = re.subn(pattern, repl, s)
+                  if k:
+                      open(path, "w").write(n)
+                      print(f"OK {label} ({path}, {k}x)")
+                      done = True
+              if not done:
+                  print(f"::warning::{label}: pola tidak ketemu (dilewati, tidak fatal)")
+              return done
+
+          sched = ["kernel/sched/fair.c", "kernel/sched/core.c", "kernel/sched/sched.h"]
+          # sched_latency / min_granularity / wakeup_granularity TIDAK dipatch di sini:
+          # nilai gaming (3ms / 0.4ms / 0.5ms) hanya aktif saat governor kaelltzyy dipilih
+          # (lihat cpufreq_kaelltzyy.c), jadi di luar game scheduler tetap normal.
+          # Task lebih cepat boleh migrasi antar core
+          patch(sched, r"(sysctl_sched_migration_cost\s*=\s*)\d+(?:ULL|UL);", r"\g<1>200000UL;", "sched_migration_cost 0.2ms")
+          # TCP: jangan reset congestion window setelah koneksi idle (game online, lompat ping)
+          patch(["net/ipv4/tcp_ipv4.c"], r"(sysctl_tcp_slow_start_after_idle\s*=\s*)1;", r"\g<1>0;", "tcp_slow_start_after_idle_off")
+          # BORE: toleransi burst 22 -> 24 (~4ms -> ~16ms): thread game yang jalan ~1 frame tidak dipenalti prioritasnya
+          patch(["kernel/sched/fair.c"], r"(sched_burst_penalty_offset\s*=\s*)\d+;", r"\g<1>24;", "bore_penalty_offset 24")
+
+          # nr_migrate: buang const_debug supaya bisa ditulis governor kaelltzyy saat game mode.
+          # Flag NR_MIGRATE_OK dikirim ke step build (-DKAELLTZYY_NR_MIGRATE) hanya kalau pola ketemu.
+          ok = patch(sched, r"const_debug(\s+unsigned\s+int\s+sysctl_sched_nr_migrate)", r"\g<1>", "nr_migrate_writable")
+          if ok:
+              with open(os.environ["GITHUB_ENV"], "a") as f:
+                  f.write("NR_MIGRATE_OK=1\n")
+          PY
+          echo "--- ringkasan perubahan source ---"
+          git status --short | head -n 30 || true
+          git diff --stat | tail -n 20 || true
+          echo "--- diff sched (hanya baris berubah) ---"
+          git diff -U0 kernel/sched/ | grep -E '^[+-][^+-]' | head -n 60 || true
+
+      - name: Tuning responsif UI (schedutil)
+        if: ${{ inputs.brutal_tuning }}
+        env:
+          GAMING_A: ${{ inputs.gaming_a }}
+        run: |
+          python3 - <<'PY'
+          import re, os
+          def patch(path, pattern, repl, label):
+              try:
+                  s = open(path).read()
+              except FileNotFoundError:
+                  print(f"::warning::{label}: {path} tidak ada"); return
+              n, k = re.subn(pattern, repl, s)
+              if k == 0:
+                  print(f"::warning::{label}: pola tidak ketemu (dilewati, tidak fatal)"); return
+              open(path, "w").write(n); print(f"OK {label} ({k}x)")
+
+          # Paket A: rate limit schedutil 250us (kalau gaming_a off, 1ms)
+          if os.environ.get("GAMING_A") == "true":
+              patch("kernel/sched/cpufreq_schedutil.c",
+                    r"tunables->rate_limit_us\s*=\s*cpufreq_policy_transition_delay_us\(policy\);",
+                    "tunables->rate_limit_us = 250;",
+                    "schedutil_rate_limit_250us")
+          else:
+              patch("kernel/sched/cpufreq_schedutil.c",
+                    r"tunables->rate_limit_us\s*=\s*cpufreq_policy_transition_delay_us\(policy\);",
+                    "tunables->rate_limit_us = min_t(unsigned int, cpufreq_policy_transition_delay_us(policy), 1000);",
+                    "schedutil_rate_limit_1ms")
+          # vmstat worker tiap 1s -> 5s: lebih sedikit wake-up/jitter di tiap core
+          patch("mm/vmstat.c", r"(sysctl_stat_interval\s+__read_mostly\s*=\s*)HZ;", r"\g<1>(5 * HZ);", "vmstat_interval_5s")
+          # TCP autocorking off: paket kecil (input/chat game via TCP) tidak ditahan menunggu digabung
+          patch("net/ipv4/tcp_ipv4.c", r"(net->ipv4\.sysctl_tcp_autocorking\s*=\s*)1;", r"\g<1>0;", "tcp_autocorking_off")
+
+          # BORE: penalti burst skala 1.25x -> 1.0x, thread game yang berat tidak terlalu diturunkan prioritasnya
+          patch("kernel/sched/fair.c", r"(sched_burst_penalty_scale\s*=\s*)\d+;", r"\g<1>1024;", "bore_penalty_scale_1024")
+          # Timer migration off: timer tidak dilempar ke core lain (kurangi IPI/wake-up antar core)
+          patch("kernel/time/timer.c", r"(sysctl_timer_migration\s*=\s*)1;", r"\g<1>0;", "timer_migration_off")
+          # F2FS GC thread tidur lebih lama (kurangi aktivitas tulis di background)
+          patch("fs/f2fs/gc.h", r"(#define\s+DEF_GC_THREAD_MIN_SLEEP_TIME\s+)30000", r"\g<1>60000", "f2fs_gc_min_sleep_60s")
+          patch("fs/f2fs/gc.h", r"(#define\s+DEF_GC_THREAD_MAX_SLEEP_TIME\s+)60000", r"\g<1>120000", "f2fs_gc_max_sleep_120s")
+          # Proactive compaction 20 -> 10: kerja kompaksi latar kernel dikurangi setengah
+          patch("mm/compaction.c", r"(sysctl_compaction_proactiveness\s*=\s*)20;", r"\g<1>10;", "compaction_proactiveness_10")
+          # TCP: batasi data belum terkirim di buffer 256KB (kurangi bufferbloat saat upload)
+          patch("net/ipv4/tcp_ipv4.c", r"(sysctl_tcp_notsent_lowat\s*=\s*)UINT_MAX;", r"\g<1>262144;", "tcp_notsent_lowat_256k")
+          # Buffer socket default 2x (UDP burst tidak mudah drop)
+          for d in ("rmem", "wmem"):
+              D = d.upper()
+              pat = r"(sysctl_" + d + r"_default\s+__read_mostly\s*=\s*)SK_" + D + "_MAX;"
+              rep = r"\g<1>(SK_" + D + "_MAX * 2);"
+              patch("net/core/sock.c", pat, rep, d + "_default_2x")
+          # Child runs first: proses/thread baru langsung jalan setelah fork (buka app lebih sigap)
+          patch("kernel/sched/fair.c", r"(unsigned int\s+sysctl_sched_child_runs_first\s+__read_mostly)\s*;", r"\g<1> = 1;", "child_runs_first")
+          # Budget softirq jaringan 300 -> 600
+          patch("net/core/dev.c", r"(int\s+netdev_budget\s+__read_mostly\s*=\s*)300;", r"\g<1>600;", "netdev_budget_600")
+
+          # === Paket A: BORE brutal + TCP pacing + GENTLE_FAIR_SLEEPERS off ===
+          if os.environ.get("GAMING_A") == "true":
+              patch("kernel/sched/fair.c", r"(sched_burst_smoothness_short\s*=\s*)[0-9.]+;", r"\g<1>0.1;", "bore_smoothness_short")
+              patch("kernel/sched/features.h", r"SCHED_FEAT\(GENTLE_FAIR_SLEEPERS,\s*true\)", "SCHED_FEAT(GENTLE_FAIR_SLEEPERS, false)", "gentle_fair_sleepers_off")
+          PY
+          git diff -U0 kernel/sched/cpufreq_schedutil.c mm/vmstat.c net/ipv4/tcp_ipv4.c kernel/sched/fair.c kernel/time/timer.c fs/f2fs/gc.h mm/compaction.c net/core/sock.c net/core/dev.c | grep -E '^[+-][^+-]' || true
+
+      - name: Tweak jaringan (TCP_NODELAY + buffer)
+        if: ${{ inputs.net_tweak }}
+        run: |
+          python3 - <<'PY'
+          import re, os
+          def patch(path, pattern, repl, label):
+              try:
+                  s = open(path).read()
+              except FileNotFoundError:
+                  print(f"::warning::{label}: {path} tidak ada"); return
+              n, k = re.subn(pattern, repl, s)
+              if k == 0:
+                  print(f"::warning::{label}: pola tidak ketemu (dilewati, tidak fatal)"); return
+              open(path, "w").write(n); print(f"OK {label} ({k}x)")
+
+          # Nagle off sejak socket dibuat (setsockopt dari app masih bisa menimpa)
+          patch("net/ipv4/tcp.c", r"(\ttp->out_of_order_queue = RB_ROOT;\n)",
+                r"\g<1>\ttp->nonagle = TCP_NAGLE_OFF;\n", "tcp_nodelay_default")
+          # Buffer default TCP: rmem 128K -> 256K, wmem 16K -> 128K
+          patch("net/ipv4/tcp.c", r"(sysctl_tcp_rmem\[1\]\s*=\s*)131072;", r"\g<1>262144;", "tcp_rmem_default_256k")
+          patch("net/ipv4/tcp.c", r"(sysctl_tcp_wmem\[1\]\s*=\s*)16\s*\*\s*1024;", r"\g<1>131072;", "tcp_wmem_default_128k")
+          # Batas maksimum auto-tuning minimal 6MB
+          patch("net/ipv4/tcp.c", r"(sysctl_tcp_rmem\[2\]\s*=\s*)max\(131072,\s*max_rshare\);", r"\g<1>max(6 * 1024 * 1024, max_rshare);", "tcp_rmem_max_6m")
+          patch("net/ipv4/tcp.c", r"(sysctl_tcp_wmem\[2\]\s*=\s*)max\(64\s*\*\s*1024,\s*max_wshare\);", r"\g<1>max(6 * 1024 * 1024, max_wshare);", "tcp_wmem_max_6m")
+          PY
+          git diff -U0 net/ipv4/tcp.c | grep -E '^[+-][^+-]' || true
+
+      - name: Uclamp min top-app
+        if: ${{ inputs.uclamp_top_app }}
+        run: |
+          python3 - <<'PY'
+          import re, os
+          p = "kernel/sched/core.c"
+          s = open(p).read()
+          pat = re.compile(r"(static int cpu_cgroup_css_online\(.*?CONFIG_UCLAMP_TASK_GROUP[^\n]*\n.*?)(\tcpu_util_update_eff\(css\);)", re.S)
+          add = ("\t/* Kaelltzyy: uclamp.min default 700 untuk cgroup top-app */\n"
+                 "\tif (css->cgroup && css->cgroup->kn && css->cgroup->kn->name &&\n"
+                 "\t    !strcmp(css->cgroup->kn->name, \"top-app\"))\n"
+                 "\t\tuclamp_se_set(&css_tg(css)->uclamp_req[UCLAMP_MIN], 700, true);\n")
+          n, k = pat.subn(lambda m: m.group(1) + add + m.group(2), s, count=1)
+          if k == 0:
+              print("::warning::uclamp top-app: pola cpu_cgroup_css_online tidak ketemu (dilewati)")
+          else:
+              open(p, "w").write(n); print("OK uclamp top-app min 700")
+          PY
+          git diff -U0 kernel/sched/core.c | grep -E '^[+-][^+-]' || true
+
+      - name: Tuning tambahan (jaringan + softirq)
+        if: ${{ inputs.gaming_b }}
+        run: |
+          python3 - <<'PY'
+          import re, os
+          def patch(path, pattern, repl, label):
+              try:
+                  s = open(path).read()
+              except FileNotFoundError:
+                  print(f"::warning::{label}: {path} tidak ada"); return
+              n, k = re.subn(pattern, repl, s)
+              if k == 0:
+                  print(f"::warning::{label}: pola tidak ketemu (dilewati, tidak fatal)"); return
+              open(path, "w").write(n); print(f"OK {label} ({k}x)")
+
+          # Antrian backlog paket per-CPU 1000 -> 3000: burst UDP game tidak mudah drop
+          patch("net/core/dev.c", r"(int\s+netdev_max_backlog\s+__read_mostly\s*=\s*)1000;", r"\g<1>3000;", "netdev_max_backlog_3000")
+          # Bobot NAPI/backlog 64 -> 128: lebih banyak paket diproses per putaran softirq
+          patch("net/core/dev.c", r"(int\s+weight_p\s+__read_mostly\s*=\s*)64;", r"\g<1>128;", "weight_p_128")
+          # Timer slack default 50us -> 20us: latensi bangun thread sedikit lebih rapat
+          patch("init/init_task.c", r"(\.timer_slack_ns\s*=\s*)50000,", r"\g<1>20000,", "timer_slack_20us")
+          PY
+          git diff -U0 net/core/dev.c init/init_task.c | grep -E '^[+-][^+-]' || true
+
+      - name: Tuning lanjutan (scheduler, memori, I/O, jaringan)
+        if: ${{ inputs.gaming_b }}
+        run: |
+          python3 - <<'PY'
+          import re, os
+          def patch(paths, pattern, repl, label):
+              if isinstance(paths, str):
+                  paths = [paths]
+              done = False
+              for path in paths:
+                  try:
+                      s = open(path).read()
+                  except FileNotFoundError:
+                      continue
+                  n, k = re.subn(pattern, repl, s)
+                  if k:
+                      open(path, "w").write(n)
+                      print(f"OK {label} ({path}, {k}x)")
+                      done = True
+              if not done:
+                  print(f"::warning::{label}: pola tidak ketemu (dilewati, tidak fatal)")
+
+          # ===== Scheduler =====
+          # NEXT_BUDDY: task yang baru dibangunkan diprioritaskan jalan berikutnya (cache masih hangat, input/frame lebih sigap)
+          patch("kernel/sched/features.h", r"SCHED_FEAT\(NEXT_BUDDY,\s*false\)", "SCHED_FEAT(NEXT_BUDDY, true)", "sched_next_buddy")
+          # Load balance lebih cepat bereaksi: ambang imbalance 125 -> 115 (default) dan 117 -> 110 (cluster berbagi cache)
+          patch("kernel/sched/topology.c", r"(\.imbalance_pct\s*=\s*)117,", r"\g<1>110,", "imbalance_pct_110")
+
+          # ===== Memori =====
+          # extfrag threshold 500 -> 750: kompaksi untuk alokasi besar lebih jarang (kurangi stall saat game)
+          patch(["mm/vmstat.c", "mm/compaction.c"], r"(int\s+sysctl_extfrag_threshold\s*=\s*)500;", r"\g<1>750;", "extfrag_threshold_750")
+
+          # ===== Jaringan =====
+          # Waktu maksimum softirq jaringan per putaran 2ms -> 4ms (UDP burst game lebih jarang tertunda)
+          patch("net/core/dev.c", r"(unsigned\s+int\s+__read_mostly\s+netdev_budget_usecs\s*=\s*)2\s*\*\s*USEC_PER_SEC\s*/\s*HZ;", r"\g<1>4 * USEC_PER_SEC / HZ;", "netdev_budget_usecs_x2")
+          PY
+          git diff -U0 kernel/sched/features.h kernel/sched/topology.c mm/vmstat.c mm/compaction.c block/mq-deadline.c net/core/dev.c | grep -E '^[+-][^+-]' || true
+
+      - name: Info versi kernel
+        run: |
+          make kernelversion
+          git log -3 --oneline || true
+          echo "--- BORE ---"
+          grep -rn "SCHED_BORE" init/Kconfig kernel/sched/Kconfig 2>/dev/null | head -3 || true
+          echo "--- BORE tunables (nama parameter) ---"
+          grep -rn "burst" kernel/sched/fair.c kernel/sysctl.c include/linux/sched.h 2>/dev/null | head -n 40 || true
+          echo "--- BBR ---"
+          grep -n -i "bbrv3\|BBR v3" net/ipv4/tcp_bbr.c | head -3 || true
+          echo "--- nr_migrate ---"
+          grep -rn "sysctl_sched_nr_migrate" kernel/sched/ 2>/dev/null | head -n 5 || true
+
+      - name: Build kernel
+        run: |
+          set -o pipefail
+          export PATH="$HOME/neutron/bin:$PATH"
+          export CCACHE_DIR="$HOME/.ccache"
+          export CCACHE_MAXSIZE=5G
+          export CCACHE_BASEDIR="$PWD"
+          export KBUILD_BUILD_USER="kaell"
+          export KBUILD_BUILD_HOST="github-actions"
+          ccache -z || true
+
+          MAKE_ARGS=(ARCH=arm64 LLVM=1 LLVM_IAS=1 O=out
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+            CC="ccache clang")
+
+          make "${MAKE_ARGS[@]}" ${{ inputs.defconfig }}
+
+          # LTO
+          case "${{ inputs.lto_mode }}" in
+            keep)
+              echo "LTO: ikut defconfig"
+              ;;
+            thin)
+              scripts/config --file out/.config -d LTO_NONE -d LTO_CLANG_FULL -e LTO_CLANG_THIN
+              ;;
+            full)
+              scripts/config --file out/.config -d LTO_NONE -d LTO_CLANG_THIN -e LTO_CLANG_FULL
+              ;;
+            none)
+              scripts/config --file out/.config -e LTO_NONE -d LTO_CLANG_THIN -d LTO_CLANG_FULL
+              ;;
+          esac
+
+          # MGLRU (sudah di-merge dari Arkael mglru-5.10)
+          scripts/config --file out/.config -e LRU_GEN -e LRU_GEN_ENABLED -d LRU_GEN_STATS
+
+          # Governor Kaelltzyy (built-in, bukan module)
+          scripts/config --file out/.config -e CPU_FREQ_GOV_KAELLTZYY
+          if [ "${{ inputs.kaelltzyy_default }}" = "true" ]; then
+            scripts/config --file out/.config -d CPU_FREQ_DEFAULT_GOV_SCHEDUTIL -e CPU_FREQ_DEFAULT_GOV_KAELLTZYY
+          fi
+
+          # ZRAM + zstd built-in (=y) supaya tidak butuh module
+          scripts/config --file out/.config \
+            -e ZRAM -e CRYPTO_ZSTD -e ZSTD_COMPRESS -e ZSTD_DECOMPRESS \
+            -d ZRAM_DEF_COMP_LZORLE -d ZRAM_DEF_COMP_LZO -d ZRAM_DEF_COMP_LZ4 \
+            -d ZRAM_DEF_COMP_LZ4HC -d ZRAM_DEF_COMP_842 \
+            -e ZRAM_DEF_COMP_ZSTD
+          scripts/config --file out/.config -e COMPACTION
+
+          # Timer frequency 1000 Hz
+          scripts/config --file out/.config -d HZ_100 -d HZ_250 -d HZ_300 -e HZ_1000 --set-val HZ 1000
+
+          # Uclamp (boost task game dari user-space)
+          scripts/config --file out/.config -e UCLAMP_TASK -e UCLAMP_TASK_GROUP
+
+          # Energy Model wajib aktif supaya EAS bisa menempatkan task berdasar biaya energi
+          scripts/config --file out/.config -e ENERGY_MODEL -e CPU_FREQ_GOV_SCHEDUTIL
+
+          # CPUIdle governor TEO (menu rating 20 > teo 19, jadi menu harus dimatikan)
+          if [ "${{ inputs.teo_idle }}" = "true" ]; then
+            if grep -q "config CPU_IDLE_GOV_TEO" drivers/cpuidle/Kconfig; then
+              scripts/config --file out/.config -e CPU_IDLE -e CPU_IDLE_GOV_TEO -d CPU_IDLE_GOV_MENU -d CPU_IDLE_GOV_LADDER
+            else
+              echo "::warning::CPU_IDLE_GOV_TEO tidak ada di source, dilewati"
+            fi
+          fi
+
+          # Matikan power efficient workqueue
+          scripts/config --file out/.config -d WQ_POWER_EFFICIENT_DEFAULT
+
+          # RCU priority boost (butuh RCU_EXPERT)
+          scripts/config --file out/.config -e RCU_EXPERT -e RCU_BOOST --set-val RCU_BOOST_DELAY 500
+
+          # Optimasi -O3 (kalau symbol ada di source; KCFLAGS di bawah jadi fallback)
+          if grep -q "CC_OPTIMIZE_FOR_PERFORMANCE_O3" init/Kconfig; then
+            scripts/config --file out/.config -d CC_OPTIMIZE_FOR_PERFORMANCE -e CC_OPTIMIZE_FOR_PERFORMANCE_O3
+          fi
+
+          # ===== Tuning gaming brutal (semua built-in, tanpa module) =====
+          if [ "${{ inputs.brutal_tuning }}" = "true" ]; then
+            # TCP BBR (v3 dari source) jadi default: ping game lebih stabil
+            scripts/config --file out/.config -e TCP_CONG_ADVANCED -e TCP_CONG_BBR \
+              -d DEFAULT_CUBIC -d DEFAULT_RENO -e DEFAULT_BBR --set-str DEFAULT_TCP_CONG "bbr"
+
+            # Qdisc default fq: pacing rapi berpasangan dengan BBR
+            scripts/config --file out/.config -e NET_SCH_FQ \
+              -d DEFAULT_PFIFO_FAST -d DEFAULT_FQ_CODEL -d DEFAULT_SFQ -e DEFAULT_FQ \
+              --set-str DEFAULT_NET_SCH "fq"
+
+            # Loglevel console kecil: printk tidak makan CPU
+            scripts/config --file out/.config --set-val CONSOLE_LOGLEVEL_DEFAULT 4
+
+            # BORE scheduler aktif kalau symbol-nya ada di source
+            if grep -rq "config SCHED_BORE" init/Kconfig kernel/sched/Kconfig 2>/dev/null; then
+              scripts/config --file out/.config -e SCHED_BORE
+            fi
+
+            # Memori: matikan zeroing halaman tiap alloc/free + tracking zram (overhead tanpa guna di HP)
+            scripts/config --file out/.config -d INIT_ON_ALLOC_DEFAULT_ON -d INIT_ON_FREE_DEFAULT_ON -d ZRAM_MEMORY_TRACKING
+
+            # Statistik zsmalloc (debug) off + mitigasi Spectre-BHB off (overhead tiap syscall di core A76)
+            scripts/config --file out/.config -d ZSMALLOC_STAT -d MITIGATE_SPECTRE_BRANCH_HISTORY
+
+            # Matikan overhead debug yang aman untuk modul vendor
+            # CPU_FREQ_STAT sengaja TIDAK dimatikan: dipakai Android untuk battery stats
+            # DEBUG_LIST sengaja TIDAK dimatikan: modul vendor GKI bisa memanggil __list_add_valid
+            scripts/config --file out/.config \
+              -d PAGE_OWNER -d SLUB_DEBUG_ON -d DEBUG_PAGEALLOC \
+              -d PM_ADVANCED_DEBUG -d PM_DEBUG
+
+            # Preempt penuh untuk latensi input/frame terendah
+            scripts/config --file out/.config -d PREEMPT_NONE -d PREEMPT_VOLUNTARY -e PREEMPT
+          fi
+
+          # KSM dan WBT off
+          if [ "${{ inputs.ksm_wbt_off }}" = "true" ]; then
+            scripts/config --file out/.config -d KSM -d BLK_WBT -d BLK_WBT_MQ
+          fi
+
+          # RPS/XPS (biasanya sudah aktif di GKI; ini memastikan saja)
+          if [ "${{ inputs.net_tweak }}" = "true" ]; then
+            scripts/config --file out/.config -e RPS -e XPS
+          fi
+
+          # KernelSU Next (hook pakai kprobe)
+          if [ "${{ inputs.ksu_enable }}" = "true" ]; then
+            scripts/config --file out/.config -e KSU -e KPROBES -e KPROBE_EVENTS
+          fi
+
+          # Nama kernel
+          scripts/config --file out/.config --set-str LOCALVERSION "-${KERNEL_LOCALVERSION}"
+          scripts/config --file out/.config -d LOCALVERSION_AUTO
+
+          make "${MAKE_ARGS[@]}" olddefconfig
+          EXTRA_CFLAGS="-O3 -Wno-error"
+          if [ "${{ inputs.idle_limit }}" = "true" ]; then
+            EXTRA_CFLAGS="$EXTRA_CFLAGS -DKAELLTZYY_IDLE_LIMIT"
+          fi
+          if [ "${NR_MIGRATE_OK:-0}" = "1" ]; then
+            EXTRA_CFLAGS="$EXTRA_CFLAGS -DKAELLTZYY_NR_MIGRATE"
+            echo "nr_migrate game mode: aktif"
+          else
+            echo "nr_migrate game mode: dilewati"
+          fi
+          if [ "${{ inputs.gaming_b }}" = "true" ]; then
+            EXTRA_CFLAGS="$EXTRA_CFLAGS -DKAELLTZYY_VM_GAME"
+          fi
+          if [ "${{ inputs.polly }}" = "true" ]; then
+            POLLY="-mllvm -polly -mllvm -polly-run-dce -mllvm -polly-ast-use-context -mllvm -polly-detect-keep-going"
+            if echo 'int x;' | clang $POLLY -x c -c - -o /dev/null 2>/dev/null; then
+              EXTRA_CFLAGS="$EXTRA_CFLAGS $POLLY"; echo "Polly: aktif"
+            else
+              echo "::warning::clang ini tidak support Polly, dilewati"
+            fi
+          fi
+          echo "KCFLAGS: $EXTRA_CFLAGS"
+          # Pantau RAM tiap 2 menit (kalau runner mati, log terakhir menunjukkan tahap dan RAM-nya)
+          ( while true; do sleep 120; echo "[monitor] $(date +%T) $(free -m | awk '/Mem:/{printf "ram_pakai=%sMB bebas=%sMB",$3,$4}') $(free -m | awk '/Swap:/{printf "swap_pakai=%sMB",$3}') | $(tail -n1 build.log 2>/dev/null | cut -c1-80)"; done ) &
+          MON_PID=$!
+          # -j3 (bukan semua core) supaya RAM tidak habis dan runner tidak mati di tengah build
+          make "${MAKE_ARGS[@]}" KCFLAGS="$EXTRA_CFLAGS" -j3 Image 2>&1 | tee build.log
+          kill $MON_PID 2>/dev/null || true
+
+          ccache -s || true
+          test -f out/arch/arm64/boot/Image || { echo "Build gagal: Image tidak ada"; exit 1; }
+
+      - name: Cek hasil build
+        run: |
+          ls -lh out/arch/arm64/boot/Image
+          strings out/arch/arm64/boot/Image | grep -m1 "Linux version" || true
+          grep -E '^CONFIG_(HZ|PREEMPT|INIT_ON|ZSMALLOC|MITIGATE_SPECTRE|SCHED_DEBUG|SCHEDSTATS|SCHED_BORE|UCLAMP|CC_OPTIMIZE|LOCALVERSION|LTO_CLANG|CFI_CLANG|MODVERSIONS|KSU|KPROBES|WQ_POWER_EFFICIENT|RCU_BOOST|RCU_EXPERT|ZRAM|CRYPTO_ZSTD|ZSTD_COMPRESS|ZSTD_DECOMPRESS|CRYPTO_LZ4|TCP_CONG_BBR|DEFAULT_TCP_CONG|DEFAULT_BBR|DEFAULT_NET_SCH|DEFAULT_FQ|NET_SCH_FQ|CONSOLE_LOGLEVEL_DEFAULT|CPU_FREQ_GOV_KAELLTZYY|CPU_FREQ_DEFAULT_GOV|CPU_FREQ_STAT|LRU_GEN|CPU_IDLE_GOV|KSM|BLK_WBT|RPS|XPS|PAGE_OWNER|DEBUG_LIST|DEBUG_PAGEALLOC|PM_DEBUG|HARDENED_USERCOPY)' out/.config || true
+          cp out/.config kaelltzyy.config
+
+      - name: Package AnyKernel3
+        run: |
+          git clone --depth=1 "$ANYKERNEL_REPO" ak3
+          rm -rf ak3/.git ak3/README.md
+          cp out/arch/arm64/boot/Image ak3/Image
+          DATE=$(date +%Y%m%d-%H%M)
+          echo "ZIP_NAME=${KERNEL_NAME}-${DATE}" >> "$GITHUB_ENV"
+          # anykernel.sh sama seperti workflow lama yang berhasil boot:
+          # tanpa cek device, hanya ganti kernel (split_boot + flash_boot, ramdisk tidak dibongkar)
+          cat > ak3/anykernel.sh <<'AKEOF'
+          ### AnyKernel3 - Izanami-Experimental GKI 5.10 (tanpa cek device, kernel saja)
+          properties() { '
+          kernel.string=Izanami-Experimental
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+
+          boot_attributes() {
+          set_perm_recursive 0 0 755 644 $RAMDISK/*;
+          set_perm_recursive 0 0 750 750 $RAMDISK/init* $RAMDISK/sbin;
+          }
+
+          BLOCK=boot;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          split_boot;
+          flash_boot;
+          AKEOF
+          cd ak3
+          zip -r9 "../${KERNEL_NAME}-${DATE}.zip" . -x "*.git*"
+
+      - name: Upload zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ZIP_NAME }}
+          path: ${{ env.ZIP_NAME }}.zip
+
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: |
+            build.log
+            kaelltzyy.config
