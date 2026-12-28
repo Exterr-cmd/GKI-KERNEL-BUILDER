@@ -1,0 +1,46 @@
+name: Build Android GKI Kernel
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Maximize Build Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          df -h
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache curl flex git gnupg gperf \
+            libelf-dev libncurses5-dev libssl-dev libxml2 liblz4-tool python3 unzip zip
+
+      - name: Download Toolchain (Clang)
+        run: |
+          mkdir -p clang
+          wget -q https://googlesource.com
+          tar -xzf clang-r416183b.tar.gz -C clang/
+          rm clang-r416183b.tar.gz
+
+      - name: Clone Kernel Source
+        run: |
+          git clone --depth=1 -b android12-5.10 https://googlesource.com kernel
+
+      - name: Compile Kernel
+        working-directory: kernel
+        run: |
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 gki_defconfig
+          make -j$(nproc --all) O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 Image
+
+      - name: Upload Kernel Image
+        uses: actions/upload-artifact@v4
+        with:
+          name: GKI-Kernel-Image
+          path: kernel/out/arch/arm64/boot/Image
