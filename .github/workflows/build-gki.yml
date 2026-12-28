@@ -43,7 +43,7 @@ jobs:
         run: |
           curl -LSs "https://raw.githubusercontent.com/KOWX712/KernelSU/main/kernel/setup.sh" | bash -s main
 
-      - name: Patch Droidspaces, BBRv3, NTSync, TCP Fast Open
+      - name: Patch Droidspaces, BBRv3, NTSync, ADIOS, Thermal Game Mode, TCP Fast Open
         working-directory: kernel
         run: |
           fetch() {
@@ -61,6 +61,57 @@ jobs:
           for p in ntsync_base.patch ntsync_compat_android12-5.10.patch; do
             patch -p1 -F2 --forward --no-backup-if-mismatch < "../wk/common/ntsync/$p"
           done
+          # ADIOS I/O scheduler. Bagian elevator.c (jadikan default) gagal di 5.10, sengaja dilewati
+          patch -p1 -F2 --forward --no-backup-if-mismatch < ../wk/common/adios/adios_ioscheduler_5.10.patch || true
+          rm -f block/elevator.c.rej
+          test -z "$(find . -name '*.rej')"
+          test -f block/adios.c
+          grep -q 'adios.o' block/Makefile
+          grep -q 'MQ_IOSCHED_ADIOS' block/Kconfig.iosched
+          # Thermal Game Mode (patch buatan sendiri, mati secara default)
+          patch -p1 --forward --no-backup-if-mismatch << 'PATCH'
+          diff --git a/drivers/thermal/gov_step_wise.c b/drivers/thermal/gov_step_wise.c
+          index 2ae7198d3..7afa8b7ac 100644
+          --- a/drivers/thermal/gov_step_wise.c
+          +++ b/drivers/thermal/gov_step_wise.c
+          @@ -10,11 +10,20 @@
+            * ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+            */
+           
+          +#include <linux/moduleparam.h>
+          +#include <linux/string.h>
+           #include <linux/thermal.h>
+           #include <trace/events/thermal.h>
+           
+           #include "thermal_core.h"
+           
+          +/* Game mode: off by default, raises only passive/active trips */
+          +#define GAME_OFFSET_MAX_MC 5000
+          +static bool game_mode;
+          +module_param(game_mode, bool, 0644);
+          +static int game_offset_mc;
+          +module_param(game_offset_mc, int, 0644);
+          +
+           /*
+            * If the temperature is higher than a trip point,
+            *    a. if the trend is THERMAL_TREND_RAISING, use higher cooling
+          @@ -132,6 +141,15 @@ static void thermal_zone_trip_update(struct thermal_zone_device *tz, int trip)
+           
+           	trend = get_tz_trend(tz, trip);
+           
+          +	/* Never touch hot/critical trips or battery and charger zones */
+          +	if (READ_ONCE(game_mode) &&
+          +	    (trip_type == THERMAL_TRIP_PASSIVE ||
+          +	     trip_type == THERMAL_TRIP_ACTIVE) &&
+          +	    !strstr(tz->type, "batt") && !strstr(tz->type, "bms") &&
+          +	    !strstr(tz->type, "chg") && !strstr(tz->type, "charg"))
+          +		trip_temp += clamp(READ_ONCE(game_offset_mc), 0,
+          +				   GAME_OFFSET_MAX_MC);
+          +
+           	if (tz->temperature >= trip_temp) {
+           		throttle = true;
+           		trace_thermal_zone_trip(tz, trip, trip_type);
+          PATCH
           # TCP Fast Open: aktif untuk client dan server (nilai 3)
           sed -i 's/sysctl_tcp_fastopen = TFO_CLIENT_ENABLE;/sysctl_tcp_fastopen = TFO_CLIENT_ENABLE | TFO_SERVER_ENABLE;/' net/ipv4/tcp_ipv4.c
           grep -q 'TFO_CLIENT_ENABLE | TFO_SERVER_ENABLE' net/ipv4/tcp_ipv4.c
@@ -98,9 +149,11 @@ jobs:
           ./scripts/config --file out/.config -e CONFIG_NTSYNC -e CONFIG_NET_SCH_CAKE
           # LZ4HC
           ./scripts/config --file out/.config -e CONFIG_CRYPTO_LZ4HC
+          # ADIOS
+          ./scripts/config --file out/.config -e CONFIG_MQ_IOSCHED_ADIOS
           make $ARGS olddefconfig
           # Berhenti lebih awal kalau ada setelan penting yang tidak aktif
-          for o in CRYPTO_LZ4HC NTSYNC NET_SCH_CAKE LTO_CLANG_THIN KSU HZ_1000 DEFAULT_BBR3 SYSVIPC IPC_NS PID_NS; do
+          for o in MQ_IOSCHED_ADIOS CRYPTO_LZ4HC NTSYNC NET_SCH_CAKE LTO_CLANG_THIN KSU HZ_1000 DEFAULT_BBR3 SYSVIPC IPC_NS PID_NS; do
             grep "^CONFIG_$o=y" out/.config
           done
           make -j$(nproc) $ARGS LOCALVERSION= Image 2>&1 | tee build.log || { grep -n -B5 -A5 -E "error:|Error [0-9]" build.log | head -80; exit 1; }
