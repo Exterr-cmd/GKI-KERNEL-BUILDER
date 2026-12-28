@@ -29,24 +29,24 @@ jobs:
       - name: Download AOSP Clang (r416183b)
         run: |
           mkdir -p clang
-          H="https://googlesource.com"
+          D="https://googlesource.com"
           P="/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master-kernel-build-2021/clang-r416183b.tar.gz"
-          wget -q "https://${H}${P}"
+          wget -q "https://${D}${P}"
           tar -xzf clang-r416183b.tar.gz -C clang/
           rm clang-r416183b.tar.gz
 
       - name: Clone GKI 5.10 Kernel Source
         run: |
-          H="https://googlesource.com"
+          D="https://googlesource.com"
           P="/kernel/common"
-          git clone --depth=1 -b ${{ github.event.inputs.kernel_branch }} "https://${H}${P}" kernel
+          git clone --depth=1 -b ${{ github.event.inputs.kernel_branch }} "https://${D}${P}" kernel
 
       - name: Integrate KowSU
         working-directory: kernel
         run: |
-          H="https://githubusercontent.com"
+          D="https://githubusercontent.com"
           P="/KOWX712/KernelSU/main/kernel/setup.sh"
-          curl -LSs "https://${H}${P}" | bash -s main
+          curl -LSs "https://${D}${P}" | bash -s main
 
       - name: Compile Kernel
         working-directory: kernel
@@ -59,9 +59,9 @@ jobs:
 
       - name: Pack with AnyKernel3
         run: |
-          H="github.com"
+          D="github.com"
           P="/osm0sis/AnyKernel3.git"
-          git clone --depth=1 "https://${H}${P}"
+          git clone --depth=1 "https://${D}${P}"
           cp kernel/out/arch/arm64/boot/Image AnyKernel3/
           cd AnyKernel3
           rm -rf .git README.md
