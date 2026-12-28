@@ -24,7 +24,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bc bison build-essential ccache curl flex git gnupg gperf \
-            libelf-dev libncurses5-dev libssl-dev libxml2 liblz4-tool python3 unzip zip
+            libelf-dev libncurses5-dev libssl-dev libxml2 liblz4-tool python3 unzip zip \
+            dwarves gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi
 
       - name: Download AOSP Clang (r416183b)
         run: |
@@ -46,10 +47,11 @@ jobs:
         working-directory: kernel
         run: |
           export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
-          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 gki_defconfig
-          ./scripts/config --file out/.config -e CONFIG_KSU
-          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
-          make -j$(nproc --all) O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 Image
+          ARGS="O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-"
+          make $ARGS gki_defconfig
+          ./scripts/config --file out/.config -e CONFIG_KSU -d CONFIG_DEBUG_INFO_BTF
+          make $ARGS olddefconfig
+          make -j$(nproc --all) $ARGS Image
 
       - name: Pack with AnyKernel3
         run: |
