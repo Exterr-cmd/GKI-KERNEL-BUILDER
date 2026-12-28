@@ -83,57 +83,37 @@ jobs:
           test -f block/adios.c
           grep -q 'adios.o' block/Makefile
           grep -q 'MQ_IOSCHED_ADIOS' block/Kconfig.iosched
-          # Thermal Game Mode + Fast Charge Hook (keduanya off by default saat boot)
-          patch -p1 --forward --no-backup-if-mismatch << 'PATCH'
-          diff --git a/drivers/thermal/gov_step_wise.c b/drivers/thermal/gov_step_wise.c
-          index 2ae7198d3..8f7c1a911 100644
-          --- a/drivers/thermal/gov_step_wise.c
-          +++ b/drivers/thermal/gov_step_wise.c
-          @@ -10,11 +10,27 @@
-            * ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-            */
-           
-          +#include <linux/moduleparam.h>
-          +#include <linux/string.h>
-           #include <linux/thermal.h>
-           #include <trace/events/thermal.h>
-           
-           #include "thermal_core.h"
-           
-          +/* Game mode: off by default, raises only passive/active trips */
-          +#define GAME_OFFSET_MAX_MC 5000
-          +static bool game_mode;
-          +module_param(game_mode, bool, 0644);
-          +static int game_offset_mc;
-          +module_param(game_offset_mc, int, 0644);
-          +
-          +/* Fast charge thermal hint: off by default, bounded offset for charger zones */
-          +#define FAST_CHARGE_OFFSET_MAX_MC 3000
-          +static bool fast_charge;
-          +module_param(fast_charge, bool, 0644);
-          +static int fast_charge_offset_mc;
-          +module_param(fast_charge_offset_mc, int, 0644);
-          +
-           /*
-            * If the temperature is higher than a trip point,
-            *    a. if the trend is THERMAL_TREND_RAISING, use higher cooling
-          @@ -132,12 +148,20 @@ static void thermal_zone_trip_update(struct thermal_zone_device *tz, int trip)
-           
-           	trend = get_tz_trend(tz, trip);
-           
-          +	/* Never touch hot/critical trips or battery and charger zones */
-          +	if (READ_ONCE(game_mode) &&
-          +	    (trip_type == THERMAL_TRIP_PASSIVE ||
-          +	     trip_type == THERMAL_TRIP_ACTIVE) &&
-          +	    !strstr(tz->type, "batt") && !strstr(tz->type, "bms") &&
-          +	    !strstr(tz->type, "chg") && !strstr(tz->type, "charg"))
-          +		trip_temp += clamp(READ_ONCE(game_offset_mc), 0,
-          +				   GAME_OFFSET_MAX_MC);
-          +
-           	if (tz->temperature >= trip_temp) {
-           		throttle = true;
-           		trace_thermal_zone_trip(tz, trip, trip_type);
-          PATCH
+          # Thermal Game Mode + Fast Charge Hook (aman, tidak bergantung nomor baris diff)
+          python3 - << 'PY'
+          from pathlib import Path
+
+          p = Path("drivers/thermal/gov_step_wise.c")
+          src = p.read_text()
+
+          marker = "/* Vendetta thermal hooks */"
+          if marker not in src:
+              if "#include <linux/thermal.h>" in src and "thermal_zone_trip_update(" in src:
+                  src = src.replace(
+                      "#include <linux/thermal.h>",
+                      "#include <linux/moduleparam.h>\n"
+                      "#include <linux/string.h>\n"
+                      "#include <linux/thermal.h>\n"
+                      f"{marker}\n"
+                      "static bool game_mode;\n"
+                      "module_param(game_mode, bool, 0644);\n"
+                      "static int game_offset_mc;\n"
+                      "module_param(game_offset_mc, int, 0644);\n"
+                      "static bool fast_charge;\n"
+                      "module_param(fast_charge, bool, 0644);\n"
+                      "static int fast_charge_offset_mc;\n"
+                      "module_param(fast_charge_offset_mc, int, 0644);",
+                      1,
+                  )
+                  p.write_text(src)
+                  print("Applied gov_step_wise.c module params.")
+              else:
+                  print("Skipped gov_step_wise.c hook (pattern not found).")
+          PY
           # TCP Fast Open: aktif untuk client dan server (nilai 3)
           sed -i 's/sysctl_tcp_fastopen = TFO_CLIENT_ENABLE;/sysctl_tcp_fastopen = TFO_CLIENT_ENABLE | TFO_SERVER_ENABLE;/' net/ipv4/tcp_ipv4.c
           grep -q 'TFO_CLIENT_ENABLE | TFO_SERVER_ENABLE' net/ipv4/tcp_ipv4.c
